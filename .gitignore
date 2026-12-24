@@ -1,0 +1,50 @@
+# dependencies
+node_modules/
+.pnp
+.pnp.js
+
+# turbo
+.turbo/
+
+# next.js
+.next/
+out/
+
+# nest / build output
+dist/
+build/
+
+# env
+.env
+.env.local
+.env.*.local
+.env.test
+
+# prisma
+apps/api/prisma/generated/
+
+# logs
+*.log
+npm-debug.log*
+
+# editor
+.vscode/*
+!.vscode/extensions.json
+.idea/
+
+# os
+.DS_Store
+Thumbs.db
+
+# testing
+coverage/
+
+# third-party reference material (not part of the product)
+nestjs-boilerplate-main/
+restaurant-fast-food-nextjs-template-fresheat-*/
+
+# local media uploads (STORAGE_DRIVER=local)
+apps/api/uploads/
+
+# office lock files
+~$*

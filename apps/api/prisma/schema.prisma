@@ -1,0 +1,1454 @@
+// SnapDine — Module 1 schema
+// Multi-tenancy strategy: single Postgres database, row-level scoping via
+// `restaurantId` on every tenant-owned table. SUPER_ADMIN users have
+// restaurantId = null and bypass tenant scoping at the application layer.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+enum UserRole {
+  SUPER_ADMIN
+  RESTAURANT_ADMIN // owner (isOwner=true) and managers (isOwner=false)
+  WAITER
+  KITCHEN
+  CASHIER // Module 11: works the POS register only
+  CUSTOMER // reserved for future named-account customers; guests get a stateless JWT, not a User row
+}
+
+enum TableStatus {
+  AVAILABLE
+  OCCUPIED
+  ORDERED
+  READY_TO_SERVE
+  NEEDS_BILL
+  CLEANING
+}
+
+// DELIVERY is reserved for Module 13 (delivery, future roadmap) and unused for now.
+// Who caused a table status change (TableStatusLog.actorType).
+enum TableActorType {
+  STAFF
+  GUEST
+  SYSTEM
+}
+
+enum OrderType {
+  DINE_IN
+  TAKEAWAY // Module 11: counter sale collected with a pickup token
+  COUNTER // Module 11: retail / over-the-counter sale
+  DELIVERY
+}
+
+enum OrderStatus {
+  PLACED
+  ACCEPTED
+  PREPARING
+  READY
+  SERVED
+  BILLED
+  CANCELLED
+  // --- Module 11: register sales before payment (never on the KDS, a bill
+  // or a report).
+  DRAFT
+  HELD
+  PENDING_PAYMENT // ordered from a phone at the counter QR, pay at the till
+  EXPIRED // a pay-at-counter order nobody paid for in time
+}
+
+enum RejectionReason {
+  OUT_OF_STOCK
+  KITCHEN_CLOSING
+  TOO_BUSY
+  OTHER
+}
+
+enum PaymentStatus {
+  PENDING
+  PAID
+  FAILED
+  REFUNDED
+  PARTIALLY_REFUNDED
+}
+
+// Module 8: money returned to a guest (e.g. two phones paid the same share).
+enum RefundStatus {
+  PENDING
+  PROCESSED
+  FAILED
+}
+
+// Module 5: both sources share one order pipeline.
+enum OrderSource {
+  QR_GUEST
+  WAITER_MANUAL
+  POS
+  COUNTER_QR
+}
+
+// Module 5: collected by staff at the table, or online (Module 8).
+enum PaymentSource {
+  WAITER_MANUAL
+  ONLINE
+  POS // Module 11: taken at the register
+}
+
+// Module 6: who processed a payment. TEST is the built-in simulator (never
+// in production); STRIPE/RAZORPAY arrive with Module 8.
+enum PaymentProvider {
+  MANUAL
+  TEST
+  STRIPE
+  RAZORPAY
+}
+
+// Module 6: what part of the table's bill a payment covers.
+enum PaymentShareKind {
+  FULL
+  EQUAL_SHARE
+  MY_ITEMS
+}
+
+enum TableCallReason {
+  WAITER
+  BILL
+  HELP
+}
+
+enum TableCallStatus {
+  OPEN
+  ACKNOWLEDGED
+  RESOLVED
+}
+
+enum PaymentMethod {
+  CASH
+  CARD
+  UPI
+  WALLET
+  OTHER
+}
+
+// --- Module 11: POS & counter sales -----------------------------------------
+enum BusinessType {
+  RESTAURANT
+  CAFE
+  TAKEAWAY
+  RETAIL
+}
+
+enum TaxClass {
+  STANDARD // the restaurant's tax rate
+  EXEMPT
+}
+
+enum DiscountType {
+  PERCENT
+  AMOUNT
+}
+
+enum ShiftStatus {
+  OPEN
+  CLOSED
+}
+
+enum CashMovementType {
+  PAID_IN
+  PAID_OUT
+}
+
+// --- Module 9: SaaS subscription & billing ------------------------------------
+// Transitions live in @snapdine/types BILLING_TRANSITIONS; only
+// BillingStateService writes Restaurant.billingStatus.
+enum BillingStatus {
+  TRIALING
+  ACTIVE
+  PAST_DUE
+  SUSPENDED
+  CANCELLED
+}
+
+enum BillingInterval {
+  MONTHLY
+  YEARLY
+}
+
+enum BillingActorType {
+  SYSTEM
+  WEBHOOK
+  SUPER_ADMIN
+  OWNER
+}
+
+enum BillingInvoiceStatus {
+  PAID
+  FAILED
+  PENDING
+}
+
+enum BillingCheckoutStatus {
+  CREATED
+  AUTHORIZED
+  ABANDONED
+}
+
+enum AuditActorType {
+  USER
+  SUPER_ADMIN
+  SYSTEM
+  WEBHOOK
+  CUSTOMER
+}
+
+enum AuditCategory {
+  AUTH
+  STAFF
+  MENU
+  TABLES
+  ORDERS
+  PAYMENTS
+  POS
+  INVENTORY
+  SETTINGS
+  BILLING
+  SECURITY
+  EXPORT
+  SUPPORT
+  SYSTEM
+}
+
+enum AuditSeverity {
+  INFO
+  NOTICE
+  WARNING
+  CRITICAL
+}
+
+enum AuditOutcome {
+  SUCCESS
+  DENIED
+  FAILED
+}
+
+enum PlanCode {
+  TRIAL
+  BASIC
+  PRO
+}
+
+// ---------------------------------------------------------------------------
+// Models
+// ---------------------------------------------------------------------------
+
+model Restaurant {
+  id                   String   @id @default(cuid())
+  name                 String
+  slug                 String   @unique
+  description          String?
+  // Storage key (not a URL): the storage driver turns it into a public URL,
+  // so moving buckets/CDNs never requires a data migration.
+  logoKey              String?
+  cuisineTags          String[]
+  phone                String?
+  addressLine1         String
+  addressLine2         String?
+  city                 String
+  state                String?
+  postalCode           String?
+  country              String   @default("IN")
+  isActive             Boolean  @default(true)
+  hasWaiterService     Boolean  @default(true)
+  // IANA zone � "today" in reports and opening hours are in local time.
+  timezone             String   @default("Asia/Kolkata")
+  currency             String   @default("INR") // ISO 4217
+  taxRatePercent       Decimal  @default(0) @db.Decimal(5, 2)
+  serviceChargePercent Decimal  @default(0) @db.Decimal(5, 2)
+  tippingEnabled       Boolean  @default(true)
+  // Module 8: last receipt number issued (incremented in the payment tx).
+  receiptCounter       Int      @default(0)
+
+  // --- Module 7: public marketplace. Everything else on a restaurant's
+  // public page is derived (rating, price level, availability) — never
+  // entered twice. Coordinates come from a pin the admin drops on a map.
+  latitude          Float?
+  longitude         Float?
+  // Hero banner (storage key, like logoKey).
+  coverKey          String?
+  // "Show on the SnapDine marketplace" — on by default (opt-out). Module 9
+  // adds billingStatus/plan rules on top (see marketplace/listing.ts).
+  marketplaceListed Boolean @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // --- Module 9: SaaS subscription. billingStatus decides whether staff and
+  // guests can use SnapDine (see BillingStateService / SubscriptionGuard).
+  // New restaurants start on the (internal) trial plan; fixed ids are seeded
+  // by the migration.
+  subscriptionPlanId    String           @default("plan_trial")
+  subscriptionPlan      SubscriptionPlan @relation(fields: [subscriptionPlanId], references: [id])
+  billingStatus         BillingStatus    @default(TRIALING)
+  billingInterval       BillingInterval?
+  trialEndsAt           DateTime?
+  currentPeriodEnd      DateTime?
+  // Set when a renewal fails (PAST_DUE); past it the account is suspended.
+  graceEndsAt           DateTime?
+  cancelAtPeriodEnd     Boolean          @default(false)
+  // Gateway ids (provider-neutral names: Razorpay today).
+  billingCustomerId     String?
+  billingSubscriptionId String?          @unique
+  // Gateway time of the newest subscription event applied (ignores stale,
+  // out-of-order webhooks).
+  billingEventAt        DateTime?
+
+  // --- Module 10: inventory. How auto-86'd dishes look to guests, when the
+  // "Only N left" tag appears, and when the daily low-stock digest last ran.
+  soldOutDisplay       SoldOutDisplay @default(SHOW)
+  lowPortionsThreshold Int            @default(5)
+  lastStockDigestAt    DateTime?
+
+  // --- Module 11: what kind of business this is. Presets fill the switches;
+  // each switch stays editable. Tables off = no table/QR/waiter screens.
+  businessType               BusinessType @default(RESTAURANT)
+  tablesEnabled              Boolean      @default(true)
+  kitchenEnabled             Boolean      @default(true)
+  qrOrderingEnabled          Boolean      @default(true)
+  // Prices already include tax (common for retail / cafés).
+  taxInclusive               Boolean      @default(false)
+  // Cashiers may give up to this % off without a manager PIN.
+  maxCashierDiscountPct      Decimal      @default(10) @db.Decimal(5, 2)
+  receiptHeader              String?
+  receiptFooter              String?
+  // Pay at counter: order from a phone, pay at the till.
+  payAtCounterEnabled        Boolean      @default(false)
+  sendToKitchenBeforePayment Boolean      @default(false)
+  pendingOrderTtlMinutes     Int          @default(30)
+  // Secret for the public pickup-token board (/board/:displayToken).
+  displayToken               String?      @unique
+
+  tables           RestaurantTable[]
+  users            User[]
+  menuCategories   MenuCategory[]
+  menuItems        MenuItem[]
+  orders           Order[]
+  reviews          Review[]
+  tableStatusLog   TableStatusLog[]
+  orderStatusLog   OrderStatusLog[]
+  openingHours     OpeningHours[]
+  staffInvites     StaffInvite[]
+  waiterShifts     WaiterShift[]
+  payments         Payment[]
+  tips             Tip[]
+  billSplits       BillSplit[]
+  tableCalls       TableCall[]
+  billingInvoices  BillingInvoice[]
+  billingEvents    BillingEvent[]
+  billingCheckouts BillingCheckout[]
+  inventoryItems   InventoryItem[]
+  recipeLines      RecipeLine[]
+  stockMovements   StockMovement[]
+  suppliers        Supplier[]
+  stockAlerts      StockAlert[]
+  notifications    Notification[]
+  registers        Register[]
+  posShifts        PosShift[]
+  cashMovements    CashMovement[]
+  auditSettings    AuditSettings?
+
+  @@index([slug])
+  @@index([isActive, marketplaceListed])
+  @@index([billingStatus, graceEndsAt])
+  @@index([billingStatus, trialEndsAt])
+}
+
+// One row per weekday (0 = Sunday). A table rather than JSON so the
+// Marketplace can query "open now" in SQL.
+model OpeningHours {
+  id           String     @id @default(cuid())
+  restaurantId String
+  restaurant   Restaurant @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  dayOfWeek    Int
+  opensAt      String // "HH:mm", restaurant-local
+  closesAt     String // "HH:mm"; "24:00" = midnight
+  isClosed     Boolean    @default(false)
+
+  @@unique([restaurantId, dayOfWeek])
+}
+
+// Pending/used staff invitations. Only a hash of the emailed token is
+// stored, so a database leak doesn't hand out working invite links.
+model StaffInvite {
+  id           String     @id @default(cuid())
+  restaurantId String
+  restaurant   Restaurant @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  email        String
+  role         UserRole
+  firstName    String?
+  tokenHash    String     @unique
+  invitedById  String?
+  invitedBy    User?      @relation("SentInvites", fields: [invitedById], references: [id], onDelete: SetNull)
+  expiresAt    DateTime
+  acceptedAt   DateTime?
+  revokedAt    DateTime?
+  createdAt    DateTime   @default(now())
+
+  @@index([restaurantId, createdAt])
+}
+
+model RestaurantTable {
+  id               String      @id @default(cuid())
+  restaurantId     String
+  restaurant       Restaurant  @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  label            String
+  capacity         Int
+  // The only QR token currently accepted for this table. Regenerating the
+  // QR overwrites it, which revokes every previously printed/shown code.
+  qrToken          String?     @unique
+  qrIssuedAt       DateTime?
+  // Floor-plan grouping/order (Module 2).
+  section          String?
+  sortOrder        Int         @default(0)
+  // Only ever written by TableStatusService.transition() � never directly.
+  status           TableStatus @default(AVAILABLE)
+  statusChangedAt  DateTime    @default(now())
+  // Identifies the party currently seated. Set when the table is seated,
+  // cleared when it is cleaned/freed; guest tokens carry it, so a previous
+  // party's token can't act on the table after they leave.
+  seatingId        String?
+  assignedWaiterId String?
+  assignedWaiter   User?       @relation("AssignedTables", fields: [assignedWaiterId], references: [id], onDelete: SetNull)
+  createdAt        DateTime    @default(now())
+  updatedAt        DateTime    @updatedAt
+
+  orders    Order[]
+  statusLog TableStatusLog[]
+  payments  Payment[]
+  calls     TableCall[]
+
+  @@index([restaurantId])
+  @@index([restaurantId, status])
+  @@index([restaurantId, assignedWaiterId])
+}
+
+// Append-only audit trail of every table status change (workflow and
+// manual overrides). Written in the same transaction as the status update.
+model TableStatusLog {
+  id           String          @id @default(cuid())
+  restaurantId String
+  restaurant   Restaurant      @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  tableId      String
+  table        RestaurantTable @relation(fields: [tableId], references: [id], onDelete: Cascade)
+  fromStatus   TableStatus
+  toStatus     TableStatus
+  actorType    TableActorType
+  actorUserId  String?
+  actorUser    User?           @relation("TableStatusChanges", fields: [actorUserId], references: [id], onDelete: SetNull)
+  reason       String?
+  isOverride   Boolean         @default(false)
+  createdAt    DateTime        @default(now())
+
+  @@index([tableId, createdAt(sort: Desc)])
+  @@index([restaurantId, createdAt])
+}
+
+model User {
+  id                String      @id @default(cuid())
+  role              UserRole
+  restaurantId      String? // null only for SUPER_ADMIN
+  restaurant        Restaurant? @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  // Meaningful only when role = RESTAURANT_ADMIN. Exactly one true per
+  // restaurant — enforced by a partial unique index (see migration.sql)
+  // plus a transactional check in the application layer.
+  isOwner           Boolean     @default(false)
+  email             String      @unique
+  passwordHash      String
+  firstName         String?
+  lastName          String?
+  isActive          Boolean     @default(true)
+  // Module 11: this admin's manager PIN (bcrypt), for approving discounts and
+  // refunds at the register. pinFailedAttempts / pinLockedUntil count wrong
+  // PINs *entered from this account* (the cashier guessing): three in a row
+  // lock approvals from it for 15 minutes.
+  pinHash           String?
+  pinFailedAttempts Int         @default(0)
+  pinLockedUntil    DateTime?
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
+
+  sessions           Session[]
+  sentInvites        StaffInvite[]           @relation("SentInvites")
+  assignedTables     RestaurantTable[]       @relation("AssignedTables")
+  tableStatusChanges TableStatusLog[]        @relation("TableStatusChanges")
+  orderStatusChanges OrderStatusLog[]        @relation("OrderStatusChanges")
+  shifts             WaiterShift[]
+  ordersKeyedIn      Order[]                 @relation("OrdersKeyedIn")
+  paymentsReceived   Payment[]               @relation("PaymentsReceived")
+  tipsReceived       Tip[]                   @relation("TipsReceived")
+  callsAcknowledged  TableCall[]             @relation("CallsAcknowledged")
+  billingEvents      BillingEvent[]          @relation("BillingEventsBy")
+  stockMovements     StockMovement[]         @relation("StockMovementsBy")
+  notifications      Notification[]
+  notificationPrefs  NotificationPreference?
+  posShifts          PosShift[]              @relation("PosShiftCashier")
+  cashMovements      CashMovement[]          @relation("CashMovementsBy")
+  ordersSold         Order[]                 @relation("OrdersSold")
+  discountsApproved  Order[]                 @relation("DiscountsApproved")
+  refundsApproved    Refund[]                @relation("RefundsApproved")
+  refundsIssued      Refund[]                @relation("RefundsIssued")
+
+  @@index([restaurantId])
+}
+
+// Backs staff refresh-token revocation. Guest sessions are intentionally
+// NOT tracked here — they're stateless JWTs (see Module 1 plan rationale).
+model Session {
+  id                 String    @id @default(cuid())
+  userId             String
+  user               User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  hashedRefreshToken String
+  createdAt          DateTime  @default(now())
+  expiresAt          DateTime
+  // Set on logout/rotation instead of deleting the row, so a replayed
+  // refresh token can be recognised as reuse (and all sessions revoked).
+  revokedAt          DateTime?
+
+  @@index([userId])
+}
+
+model MenuCategory {
+  id           String     @id @default(cuid())
+  restaurantId String
+  restaurant   Restaurant @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  name         String
+  sortOrder    Int        @default(0)
+  isActive     Boolean    @default(true)
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+
+  menuItems MenuItem[]
+
+  @@index([restaurantId])
+}
+
+model MenuItem {
+  id                String             @id @default(cuid())
+  restaurantId      String
+  restaurant        Restaurant         @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  categoryId        String?
+  category          MenuCategory?      @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  name              String
+  price             Decimal            @db.Decimal(10, 2)
+  description       String?
+  photoKey          String? // storage key, see Restaurant.logoKey
+  isVegetarian      Boolean            @default(false)
+  allergens         String[]
+  isAvailable       Boolean            @default(true)
+  sortOrder         Int                @default(0)
+  // --- Module 10: inventory tracking. PORTIONS counts plates left
+  // (portionsRemaining); RECIPE deducts ingredients via RecipeLine.
+  trackingMode      MenuTrackingMode   @default(NONE)
+  portionsRemaining Int?
+  // Who switched it off: a person (never undone by the system) or inventory.
+  unavailableReason UnavailableReason?
+  // --- Module 11: POS / retail. A variant (size, flavour) is its own item
+  // with its own price and barcode, pointing at the parent via variantOf.
+  barcode           String?
+  sku               String?
+  taxClass          TaxClass           @default(STANDARD)
+  // Sold over the counter as-is: never goes to the kitchen.
+  isRetailProduct   Boolean            @default(false)
+  // Pinned to the register's quick-keys row.
+  quickKey          Boolean            @default(false)
+  // Price typed in at the till (e.g. loose items, "Open item").
+  openPrice         Boolean            @default(false)
+  variantOf         String?
+  variantParent     MenuItem?          @relation("Variants", fields: [variantOf], references: [id], onDelete: SetNull)
+  variants          MenuItem[]         @relation("Variants")
+  variantName       String?
+  // Hidden helper items (the per-restaurant "Quick sale" line).
+  isSystem          Boolean            @default(false)
+  // Soft delete: items referenced by past orders can't be hard-deleted
+  // (OrderItem -> MenuItem is Restrict), and history must keep its names.
+  archivedAt        DateTime?
+  createdAt         DateTime           @default(now())
+  updatedAt         DateTime           @updatedAt
+
+  orderItems     OrderItem[]
+  ratings        DishRating[]
+  recipeLines    RecipeLine[]
+  stockMovements StockMovement[]
+
+  @@unique([restaurantId, barcode])
+  @@index([restaurantId])
+  @@index([restaurantId, isAvailable])
+  @@index([categoryId, sortOrder])
+  @@index([restaurantId, sku])
+}
+
+model Order {
+  id              String           @id @default(cuid())
+  restaurantId    String
+  restaurant      Restaurant       @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  tableId         String? // nullable: future DELIVERY orders (Module 13) have no table
+  table           RestaurantTable? @relation(fields: [tableId], references: [id], onDelete: SetNull)
+  orderType       OrderType        @default(DINE_IN) // DELIVERY reserved for Module 13
+  status          OrderStatus      @default(PLACED)
+  // Correlates to the stateless guest JWT's sessionId claim. Not a FK —
+  // guest sessions are not backed by a DB row (see Module 1 plan rationale).
+  guestSessionId  String?
+  // Module 5: waiter-keyed orders run through the identical pipeline.
+  source          OrderSource      @default(QR_GUEST)
+  createdByUserId String?
+  createdBy       User?            @relation("OrdersKeyedIn", fields: [createdByUserId], references: [id], onDelete: SetNull)
+  // The seated party this order belongs to (RestaurantTable.seatingId at
+  // placement): a table's bill only ever covers the current party's orders.
+  seatingId       String?
+  // Set when the table's bill covering this order is settled.
+  paidAt          DateTime?
+
+  // --- Kitchen lifecycle (Module 4). Only KitchenService changes status;
+  // every change is compare-and-set and logged in OrderStatusLog.
+  statusChangedAt  DateTime         @default(now())
+  cookMinutes      Int?
+  // Drives the guest countdown (Module 6).
+  estimatedReadyAt DateTime?
+  acceptedAt       DateTime?
+  readyAt          DateTime?
+  servedAt         DateTime?
+  cancelledAt      DateTime?
+  rejectionReason  RejectionReason?
+  rejectionNote    String?
+  // Module 10: stock deducted on accept (once); restored on cancel.
+  stockDeductedAt  DateTime?
+  stockReversedAt  DateTime?
+  // Accepted although stock went below zero — a manager should look.
+  needsStockReview Boolean          @default(false)
+
+  subtotal    Decimal @default(0) @db.Decimal(10, 2)
+  taxAmount   Decimal @default(0) @db.Decimal(10, 2)
+  totalAmount Decimal @default(0) @db.Decimal(10, 2)
+
+  // Delivery-address-shaped fields, unused while orderType = DINE_IN.
+  // Reserved now per Module 10 forward-compat note to avoid a breaking
+  // migration on this high-write table later.
+  deliveryAddressLine1 String?
+  deliveryAddressLine2 String?
+  deliveryCity         String?
+  deliveryPostalCode   String?
+  deliveryLat          Float?
+  deliveryLng          Float?
+  deliveryFee          Decimal? @db.Decimal(10, 2)
+
+  // --- Module 11: register sales -----------------------------------------
+  shiftId              String?
+  shift                PosShift?     @relation(fields: [shiftId], references: [id], onDelete: SetNull)
+  registerId           String?
+  register             Register?     @relation(fields: [registerId], references: [id], onDelete: SetNull)
+  // Who rang it up (or took payment for a counter-QR order).
+  cashierId            String?
+  cashier              User?         @relation("OrdersSold", fields: [cashierId], references: [id], onDelete: SetNull)
+  // "#42" — daily per restaurant, for takeaway / counter collection.
+  pickupToken          Int?
+  // Official, gap-free receipt number from the fiscal-year series.
+  receiptNo            String?
+  payIdempotencyKey    String?
+  // Counter-QR orders: the customer's phone sends one key per checkout, so a
+  // double tap or a retried request makes one order, not two.
+  clientRef            String?
+  customerName         String?
+  // Provisional number printed on a receipt made while offline.
+  offlineRef           String?
+  discountType         DiscountType?
+  discountValue        Decimal?      @db.Decimal(10, 2)
+  // Bill + line discounts together.
+  discountTotal        Decimal       @default(0) @db.Decimal(10, 2)
+  discountReason       String?
+  discountApprovedById String?
+  discountApprovedBy   User?         @relation("DiscountsApproved", fields: [discountApprovedById], references: [id], onDelete: SetNull)
+  serviceCharge        Decimal       @default(0) @db.Decimal(10, 2)
+  // Pay at counter: the short code the customer shows, and when it lapses.
+  counterCode          String?
+  expiresAt            DateTime?
+  heldLabel            String?
+  voidReason           String?
+  // The full PosTotals frozen at payment (tax settings may change later).
+  totalsSnapshot       Json?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  items     OrderItem[]
+  statusLog OrderStatusLog[]
+  payments  Payment[]
+  tips      Tip[]
+  reviews   Review[]
+  refunds   Refund[]
+
+  @@unique([restaurantId, receiptNo])
+  @@unique([restaurantId, payIdempotencyKey])
+  @@unique([restaurantId, clientRef])
+  @@unique([restaurantId, offlineRef])
+  @@index([restaurantId, counterCode])
+  @@index([shiftId])
+  @@index([restaurantId, status, expiresAt])
+  @@index([restaurantId, paidAt])
+  @@index([restaurantId])
+  @@index([restaurantId, status])
+  @@index([restaurantId, createdAt])
+  @@index([tableId])
+  @@index([tableId, seatingId])
+}
+
+// Append-only audit of every order status change, written in the same
+// transaction as the change (mirrors TableStatusLog).
+model OrderStatusLog {
+  id           String         @id @default(cuid())
+  restaurantId String
+  restaurant   Restaurant     @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  orderId      String
+  order        Order          @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  fromStatus   OrderStatus
+  toStatus     OrderStatus
+  actorType    TableActorType
+  actorUserId  String?
+  actorUser    User?          @relation("OrderStatusChanges", fields: [actorUserId], references: [id], onDelete: SetNull)
+  createdAt    DateTime       @default(now())
+
+  @@index([orderId, createdAt])
+  @@index([restaurantId, createdAt])
+}
+
+model OrderItem {
+  id           String   @id @default(cuid())
+  orderId      String
+  order        Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  menuItemId   String
+  menuItem     MenuItem @relation(fields: [menuItemId], references: [id], onDelete: Restrict)
+  quantity     Int
+  // Snapshot of MenuItem.price at order time — never re-read MenuItem.price
+  // for historical orders, since prices change over time.
+  unitPrice    Decimal  @db.Decimal(10, 2)
+  notes        String?
+  // --- Module 11
+  lineDiscount Decimal  @default(0) @db.Decimal(10, 2)
+  // Quick-sale / open-price name as rung up ("Misc 5").
+  nameOverride String?
+  modifiers    String[] @default([])
+  refundedQty  Int      @default(0)
+
+  stockMovements StockMovement[]
+
+  @@index([orderId])
+}
+
+model Payment {
+  id           String           @id @default(cuid())
+  restaurantId String
+  restaurant   Restaurant       @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  // The order the payment is booked against (the first of the bill's orders;
+  // every settled order gets paidAt). Split bills add one row per share.
+  orderId      String
+  order        Order            @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  tableId      String?
+  table        RestaurantTable? @relation(fields: [tableId], references: [id], onDelete: SetNull)
+  amount       Decimal          @db.Decimal(10, 2)
+  method       PaymentMethod
+  status       PaymentStatus    @default(PENDING)
+  source       PaymentSource    @default(ONLINE)
+  providerRef  String? // gateway transaction id, populated by Module 8
+
+  // Bill snapshot at settlement time (settings may change later).
+  subtotal       Decimal  @default(0) @db.Decimal(10, 2)
+  taxAmount      Decimal  @default(0) @db.Decimal(10, 2)
+  serviceCharge  Decimal  @default(0) @db.Decimal(10, 2)
+  // Cash handling.
+  tenderedAmount Decimal? @db.Decimal(10, 2)
+  changeGiven    Decimal? @db.Decimal(10, 2)
+
+  receivedByUserId String?
+  receivedBy       User?   @relation("PaymentsReceived", fields: [receivedByUserId], references: [id], onDelete: SetNull)
+  // Client-generated per attempt: a retried request returns the first result.
+  idempotencyKey   String?
+  tips             Tip[]
+
+  // --- Module 6: guest payments (partial shares of a table's bill) -------------
+  // The seated party this payment belongs to (bill = this party's orders).
+  seatingId       String?
+  shareKind       PaymentShareKind @default(FULL)
+  guestSessionId  String?
+  provider        PaymentProvider  @default(MANUAL)
+  // Gateway client secret for the pending intent; cleared once final.
+  clientSecret    String?
+  failureReason   String?
+  // Tip charged on top of the share (becomes a Tip row once PAID).
+  tipAmount       Decimal          @default(0) @db.Decimal(10, 2)
+  // MY_ITEMS: the orders this payment pays for.
+  coveredOrderIds String[]         @default([])
+
+  // --- Module 8: real gateway, receipts, refunds --------------------------
+  // The gateway's id for the captured payment (Razorpay "pay_…"); providerRef
+  // holds the order/intent ("order_…").
+  providerPaymentId String?
+  // Human label for receipts: "UPI", "Visa ••4242", "Cash".
+  methodLabel       String?
+  // Sequential per restaurant, gap-free (Restaurant.receiptCounter) — what a
+  // GST invoice number needs. Assigned when the payment is PAID.
+  receiptNumber     String?
+  receiptEmail      String?
+  refundedAmount    Decimal  @default(0) @db.Decimal(10, 2)
+  refunds           Refund[]
+
+  // --- Module 11: the register shift the money went into.
+  shiftId String?
+  shift   PosShift? @relation(fields: [shiftId], references: [id], onDelete: SetNull)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([restaurantId, idempotencyKey])
+  @@unique([restaurantId, receiptNumber])
+  @@index([providerRef])
+  @@index([tableId, seatingId])
+  @@index([orderId])
+  @@index([restaurantId, createdAt])
+  @@index([shiftId])
+}
+
+model Tip {
+  id              String         @id @default(cuid())
+  restaurantId    String
+  restaurant      Restaurant     @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  orderId         String
+  order           Order          @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  amount          Decimal        @db.Decimal(10, 2)
+  recipientUserId String? // waiter tipped, if attributable
+  recipient       User?          @relation("TipsReceived", fields: [recipientUserId], references: [id], onDelete: SetNull)
+  source          PaymentSource  @default(ONLINE)
+  method          PaymentMethod?
+  paymentId       String?
+  payment         Payment?       @relation(fields: [paymentId], references: [id], onDelete: SetNull)
+  createdAt       DateTime       @default(now())
+
+  @@index([orderId])
+  @@index([recipientUserId, createdAt])
+}
+
+// Module 5: clock in / out. Only waiters with an open shift (endedAt null)
+// receive auto-assigned tables. At most one open shift per user (partial
+// unique index in the migration).
+model WaiterShift {
+  id           String     @id @default(cuid())
+  restaurantId String
+  restaurant   Restaurant @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  userId       String
+  user         User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  startedAt    DateTime   @default(now())
+  endedAt      DateTime?
+
+  @@index([restaurantId, endedAt])
+  @@index([userId, startedAt])
+}
+
+// One review per guest phone per visit (seating): a restaurant rating plus
+// optional per-dish ratings (DishRating). orderId anchors it to the visit.
+model Review {
+  id             String       @id @default(cuid())
+  restaurantId   String
+  restaurant     Restaurant   @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  orderId        String?
+  order          Order?       @relation(fields: [orderId], references: [id], onDelete: SetNull)
+  seatingId      String?
+  guestSessionId String?
+  rating         Int // 1-5, enforced by a CHECK constraint (see migrations)
+  comment        String?
+  createdAt      DateTime     @default(now())
+  dishes         DishRating[]
+
+  @@unique([restaurantId, seatingId, guestSessionId])
+  @@index([restaurantId, createdAt])
+}
+
+model DishRating {
+  id         String   @id @default(cuid())
+  reviewId   String
+  review     Review   @relation(fields: [reviewId], references: [id], onDelete: Cascade)
+  menuItemId String
+  menuItem   MenuItem @relation(fields: [menuItemId], references: [id], onDelete: Cascade)
+  rating     Int // 1-5 (CHECK constraint)
+  comment    String?
+  createdAt  DateTime @default(now())
+
+  @@unique([reviewId, menuItemId])
+  @@index([menuItemId])
+}
+
+// Module 8: a refund issued through the gateway (or recorded for cash).
+model Refund {
+  id               String         @id @default(cuid())
+  paymentId        String
+  payment          Payment        @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+  amount           Decimal        @db.Decimal(10, 2)
+  reason           String
+  status           RefundStatus   @default(PENDING)
+  providerRefundId String?        @unique
+  // --- Module 11: register refunds (approved with a manager PIN).
+  orderId          String?
+  order            Order?         @relation(fields: [orderId], references: [id], onDelete: SetNull)
+  method           PaymentMethod?
+  restock          Boolean        @default(false)
+  // [{ orderItemId, quantity }] when specific lines were refunded.
+  lines            Json?
+  shiftId          String?
+  shift            PosShift?      @relation(fields: [shiftId], references: [id], onDelete: SetNull)
+  approvedById     String?
+  approvedBy       User?          @relation("RefundsApproved", fields: [approvedById], references: [id], onDelete: SetNull)
+  issuedById       String?
+  issuedBy         User?          @relation("RefundsIssued", fields: [issuedById], references: [id], onDelete: SetNull)
+  createdAt        DateTime       @default(now())
+  updatedAt        DateTime       @updatedAt
+
+  @@index([paymentId])
+  @@index([orderId])
+  @@index([shiftId])
+}
+
+// Module 8: every gateway webhook we accepted, so a replayed delivery is a
+// no-op (gateways retry until they get a 2xx).
+model PaymentWebhookEvent {
+  id          String    @id @default(cuid())
+  provider    String
+  eventId     String
+  type        String
+  receivedAt  DateTime  @default(now())
+  processedAt DateTime?
+
+  @@unique([provider, eventId])
+}
+
+// Module 6: an equal split of one party's bill. Locked once a share is paid.
+model BillSplit {
+  id           String     @id @default(cuid())
+  restaurantId String
+  restaurant   Restaurant @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  tableId      String
+  seatingId    String     @unique
+  parts        Int // 2-20 (CHECK constraint)
+  // Balance when the split was made; shares are taken from this.
+  amount       Decimal    @db.Decimal(10, 2)
+  createdAt    DateTime   @default(now())
+}
+
+// Module 6: "Call waiter" from a guest's phone — no order needed. At most one
+// open (OPEN/ACKNOWLEDGED) call per table (partial unique index).
+model TableCall {
+  id               String          @id @default(cuid())
+  restaurantId     String
+  restaurant       Restaurant      @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  tableId          String
+  table            RestaurantTable @relation(fields: [tableId], references: [id], onDelete: Cascade)
+  seatingId        String?
+  reason           TableCallReason @default(WAITER)
+  status           TableCallStatus @default(OPEN)
+  createdAt        DateTime        @default(now())
+  acknowledgedAt   DateTime?
+  acknowledgedById String?
+  acknowledgedBy   User?           @relation("CallsAcknowledged", fields: [acknowledgedById], references: [id], onDelete: SetNull)
+  resolvedAt       DateTime?
+
+  @@index([restaurantId, status])
+  @@index([tableId, createdAt])
+}
+
+// --- Module 9: SaaS subscription & billing ------------------------------------
+
+// Configured by SnapDine (seeded); restaurants pick one. TRIAL is internal.
+model SubscriptionPlan {
+  id                    String    @id @default(cuid())
+  code                  PlanCode  @unique
+  name                  String
+  priceMonthly          Decimal   @db.Decimal(10, 2)
+  priceYearly           Decimal   @db.Decimal(10, 2)
+  currency              String    @default("INR")
+  maxTables             Int
+  maxStaff              Int
+  marketplaceListing    Boolean   @default(true)
+  // Module 10: inventory & low-stock alerts (on for every plan today).
+  inventoryEnabled      Boolean   @default(true)
+  // Module 12: how far back the activity log reaches, and the paid extras.
+  auditRetentionDays    Int       @default(30)
+  auditExportEnabled    Boolean   @default(false)
+  auditAlertsEnabled    Boolean   @default(false)
+  // Razorpay plan ids (created once in the Razorpay dashboard / API).
+  providerPlanIdMonthly String?
+  providerPlanIdYearly  String?
+  isPublic              Boolean   @default(true)
+  sortOrder             Int       @default(0)
+  archivedAt            DateTime?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  restaurants Restaurant[]
+}
+
+// Mirror of the gateway's invoices (from webhooks), for the owner's history.
+model BillingInvoice {
+  id                String               @id @default(cuid())
+  restaurantId      String
+  restaurant        Restaurant           @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  providerInvoiceId String               @unique
+  number            String?
+  amount            Decimal              @db.Decimal(10, 2)
+  currency          String               @default("INR")
+  status            BillingInvoiceStatus
+  periodStart       DateTime?
+  periodEnd         DateTime?
+  paidAt            DateTime?
+  hostedUrl         String?
+  createdAt         DateTime             @default(now())
+  updatedAt         DateTime             @updatedAt
+
+  @@index([restaurantId, createdAt])
+}
+
+// Audit log of every billing change: webhooks, the scheduler, owners and
+// support actions by a super admin.
+model BillingEvent {
+  id           String           @id @default(cuid())
+  restaurantId String
+  restaurant   Restaurant       @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  actorType    BillingActorType
+  actorUserId  String?
+  actor        User?            @relation("BillingEventsBy", fields: [actorUserId], references: [id], onDelete: SetNull)
+  action       String
+  fromStatus   BillingStatus?
+  toStatus     BillingStatus?
+  reason       String?
+  details      Json?
+  createdAt    DateTime         @default(now())
+
+  @@index([restaurantId, createdAt])
+}
+
+// One "subscribe" attempt: the gateway subscription created for it, so a
+// retried request (same idempotency key) reuses it and a webhook that lands
+// before the browser confirms can still be matched to the restaurant.
+model BillingCheckout {
+  id                     String                @id @default(cuid())
+  restaurantId           String
+  restaurant             Restaurant            @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  idempotencyKey         String
+  planId                 String
+  interval               BillingInterval
+  providerSubscriptionId String?               @unique
+  status                 BillingCheckoutStatus @default(CREATED)
+  createdAt              DateTime              @default(now())
+  updatedAt              DateTime              @updatedAt
+
+  @@unique([restaurantId, idempotencyKey])
+}
+
+// ============================================================================
+// Module 10 — Inventory & low-stock alerts
+// ============================================================================
+
+enum InventoryItemType {
+  INGREDIENT
+  SUPPLY
+}
+
+enum InventoryUnit {
+  KG
+  G
+  L
+  ML
+  PCS
+}
+
+enum StockMovementType {
+  PURCHASE
+  SALE
+  WASTE
+  ADJUSTMENT
+  REVERSAL
+}
+
+enum WasteReason {
+  SPOILED
+  DROPPED
+  OVERCOOKED
+  STAFF_MEAL
+  OTHER
+}
+
+enum StockLevel {
+  IN_STOCK
+  LOW
+  CRITICAL
+  OUT
+}
+
+enum StockAlertStatus {
+  OPEN
+  RESOLVED
+}
+
+enum MenuTrackingMode {
+  NONE
+  PORTIONS
+  RECIPE
+}
+
+enum UnavailableReason {
+  MANUAL
+  AUTO_OUT_OF_STOCK
+}
+
+enum SoldOutDisplay {
+  SHOW
+  HIDE
+}
+
+model Supplier {
+  id           String     @id @default(cuid())
+  restaurantId String
+  restaurant   Restaurant @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  name         String
+  phone        String?
+  email        String?
+  notes        String?
+  archivedAt   DateTime?
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+
+  items InventoryItem[]
+
+  @@index([restaurantId])
+}
+
+// currentQty is only ever changed together with a StockMovement row
+// (InventoryService.applyMovement) — counts are always auditable.
+model InventoryItem {
+  id            String            @id @default(cuid())
+  restaurantId  String
+  restaurant    Restaurant        @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  name          String
+  type          InventoryItemType
+  unit          InventoryUnit
+  category      String?
+  currentQty    Decimal           @default(0) @db.Decimal(12, 3)
+  reorderLevel  Decimal           @default(0) @db.Decimal(12, 3)
+  criticalLevel Decimal           @default(0) @db.Decimal(12, 3)
+  reorderToQty  Decimal?          @db.Decimal(12, 3)
+  costPerUnit   Decimal           @default(0) @db.Decimal(12, 4)
+  // Cached from the quantities after every movement (filters, alerts).
+  level         StockLevel        @default(OUT)
+  supplierId    String?
+  supplier      Supplier?         @relation(fields: [supplierId], references: [id], onDelete: SetNull)
+  isActive      Boolean           @default(true)
+  createdAt     DateTime          @default(now())
+  updatedAt     DateTime          @updatedAt
+
+  recipeLines RecipeLine[]
+  movements   StockMovement[]
+  alerts      StockAlert[]
+
+  @@unique([restaurantId, name])
+  @@index([restaurantId, isActive, level])
+}
+
+model RecipeLine {
+  id              String        @id @default(cuid())
+  restaurantId    String
+  restaurant      Restaurant    @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  menuItemId      String
+  menuItem        MenuItem      @relation(fields: [menuItemId], references: [id], onDelete: Cascade)
+  inventoryItemId String
+  inventoryItem   InventoryItem @relation(fields: [inventoryItemId], references: [id], onDelete: NoAction)
+  qtyPerPortion   Decimal       @db.Decimal(12, 3)
+
+  @@unique([menuItemId, inventoryItemId])
+  @@index([inventoryItemId])
+}
+
+// The stock ledger. Exactly one of inventoryItemId / menuItemId (PORTIONS
+// dishes). Partial unique indexes on (orderItemId, item, type) — see the
+// migration — make a sale deduction or reversal impossible to apply twice.
+model StockMovement {
+  id              String            @id @default(cuid())
+  restaurantId    String
+  restaurant      Restaurant        @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  inventoryItemId String?
+  inventoryItem   InventoryItem?    @relation(fields: [inventoryItemId], references: [id], onDelete: Cascade)
+  menuItemId      String?
+  menuItem        MenuItem?         @relation(fields: [menuItemId], references: [id], onDelete: Cascade)
+  type            StockMovementType
+  qtyDelta        Decimal           @db.Decimal(12, 3)
+  qtyAfter        Decimal           @db.Decimal(12, 3)
+  // Cost per unit at the time (waste cost, usage cost reports).
+  unitCost        Decimal           @default(0) @db.Decimal(12, 4)
+  wasteReason     WasteReason?
+  reason          String?
+  orderId         String?
+  orderItemId     String?
+  orderItem       OrderItem?        @relation(fields: [orderItemId], references: [id], onDelete: SetNull)
+  actorId         String?
+  actor           User?             @relation("StockMovementsBy", fields: [actorId], references: [id], onDelete: SetNull)
+  createdAt       DateTime          @default(now())
+
+  @@index([restaurantId, createdAt])
+  @@index([inventoryItemId, createdAt])
+  @@index([menuItemId, createdAt])
+  @@index([orderId])
+}
+
+model StockAlert {
+  id              String           @id @default(cuid())
+  restaurantId    String
+  restaurant      Restaurant       @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  inventoryItemId String
+  inventoryItem   InventoryItem    @relation(fields: [inventoryItemId], references: [id], onDelete: Cascade)
+  level           StockLevel
+  status          StockAlertStatus @default(OPEN)
+  createdAt       DateTime         @default(now())
+  resolvedAt      DateTime?
+
+  @@index([restaurantId, status])
+}
+
+model Notification {
+  id           String     @id @default(cuid())
+  restaurantId String
+  restaurant   Restaurant @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  userId       String?
+  user         User?      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  kind         String
+  payload      Json
+  readAt       DateTime?
+  createdAt    DateTime   @default(now())
+
+  @@index([userId, readAt, createdAt])
+  @@index([restaurantId, createdAt])
+}
+
+model NotificationPreference {
+  userId           String   @id
+  user             User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  emailStockAlerts Boolean  @default(true)
+  dailyDigest      Boolean  @default(true)
+  updatedAt        DateTime @updatedAt
+}
+
+// ---------------------------------------------------------------------------
+// Module 11: POS & counter sales
+// ---------------------------------------------------------------------------
+
+// A till. One open shift per register at a time (partial unique index).
+model Register {
+  id           String     @id @default(cuid())
+  restaurantId String
+  restaurant   Restaurant @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  name         String
+  code         String // short, printed on receipts: "R1"
+  isActive     Boolean    @default(true)
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+
+  shifts        PosShift[]
+  orders        Order[]
+  receiptBlocks ReceiptBlock[]
+
+  @@unique([restaurantId, code])
+  @@index([restaurantId])
+}
+
+// A cashier's session on a register, from opening float to cash count.
+// Partial unique indexes: one OPEN shift per cashier and one per register.
+model PosShift {
+  id           String      @id @default(cuid())
+  restaurantId String
+  restaurant   Restaurant  @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  registerId   String
+  register     Register    @relation(fields: [registerId], references: [id], onDelete: NoAction)
+  cashierId    String
+  cashier      User        @relation("PosShiftCashier", fields: [cashierId], references: [id], onDelete: NoAction)
+  status       ShiftStatus @default(OPEN)
+  openedAt     DateTime    @default(now())
+  closedAt     DateTime?
+  openingFloat Decimal     @db.Decimal(10, 2)
+  // Frozen at close: float + cash sales − cash refunds + paid in − paid out.
+  expectedCash Decimal?    @db.Decimal(10, 2)
+  countedCash  Decimal?    @db.Decimal(10, 2)
+  variance     Decimal?    @db.Decimal(10, 2)
+  closeNote    String?
+
+  orders        Order[]
+  payments      Payment[]
+  refunds       Refund[]
+  cashMovements CashMovement[]
+
+  @@index([restaurantId, openedAt])
+  @@index([cashierId, openedAt])
+}
+
+// Cash put into / taken out of the drawer outside a sale.
+model CashMovement {
+  id           String           @id @default(cuid())
+  restaurantId String
+  restaurant   Restaurant       @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  shiftId      String
+  shift        PosShift         @relation(fields: [shiftId], references: [id], onDelete: Cascade)
+  type         CashMovementType
+  amount       Decimal          @db.Decimal(10, 2)
+  reason       String
+  actorId      String?
+  actor        User?            @relation("CashMovementsBy", fields: [actorId], references: [id], onDelete: SetNull)
+  createdAt    DateTime         @default(now())
+
+  @@index([shiftId])
+}
+
+// Gap-free receipt numbers: one series per restaurant per financial year
+// (India: April–March). Incremented inside the payment transaction, so a
+// rolled-back sale never burns a number.
+model ReceiptSequence {
+  restaurantId String
+  fiscalYear   String // "2026-27"
+  lastNo       Int    @default(0)
+
+  @@id([restaurantId, fiscalYear])
+}
+
+// Pickup tokens (#1, #2 …) restart every business day.
+model PickupTokenCounter {
+  restaurantId String
+  businessDate String // yyyy-mm-dd in the restaurant's timezone
+  lastNo       Int    @default(0)
+
+  @@id([restaurantId, businessDate])
+}
+
+// A range of provisional numbers handed to a register for offline sales
+// ("R1-000101"…). Never collides across registers.
+model ReceiptBlock {
+  id           String   @id @default(cuid())
+  restaurantId String
+  registerId   String
+  register     Register @relation(fields: [registerId], references: [id], onDelete: Cascade)
+  fromNo       Int
+  toNo         Int
+  createdAt    DateTime @default(now())
+
+  @@unique([registerId, fromNo])
+}
+
+// Who did what at the register (voids, discounts, refunds, cash, PIN resets).
+// Module 12: the append-only activity trail. Natively partitioned by month on
+// occurredAt (raw SQL in 20261230090000_audit_trail): the monthly partitions
+// are created by audit_ensure_partitions() and are not Prisma models. No
+// foreign keys on purpose: entries outlive the people and things they name
+// (names are snapshotted). UPDATE/DELETE/TRUNCATE are refused by triggers.
+model AuditLog {
+  id           String                   @db.VarChar(26) // ULID: sorts by time
+  occurredAt   DateTime                 @default(now()) @db.Timestamptz(3)
+  restaurantId String
+  actorType    AuditActorType
+  actorId      String?
+  actorName    String?
+  actorRole    String?
+  category     AuditCategory
+  action       String // dot notation: "menu.item.price_changed"
+  severity     AuditSeverity            @default(INFO)
+  outcome      AuditOutcome             @default(SUCCESS)
+  entityType   String?
+  entityId     String?
+  entityLabel  String?
+  summary      String
+  changes      Json? // { field: { from, to } }
+  reason       String?
+  metadata     Json?
+  requestId    String
+  method       String?
+  route        String?
+  statusCode   Int?
+  durationMs   Int?
+  ip           String?
+  userAgent    String?
+  deviceId     String?
+  // Generated (summary + entityLabel + actorName) for free-text search.
+  search       Unsupported("tsvector")? @default(dbgenerated("to_tsvector('simple'::regconfig, ((((COALESCE(summary, ''::text) || ' '::text) || COALESCE(\"entityLabel\", ''::text)) || ' '::text) || COALESCE(\"actorName\", ''::text)))"))
+
+  @@id([id, occurredAt])
+  @@index([restaurantId, occurredAt(sort: Desc)])
+  @@index([restaurantId, actorId, occurredAt(sort: Desc)])
+  @@index([restaurantId, category, occurredAt(sort: Desc)])
+  @@index([restaurantId, entityType, entityId, occurredAt(sort: Desc)])
+  @@index([restaurantId, requestId])
+  @@index([search], type: Gin)
+  @@map("audit_log")
+}
+
+// One hour of a restaurant's trail, chained to the previous hour's seal.
+model AuditSeal {
+  id           String   @id @default(cuid())
+  restaurantId String
+  periodStart  DateTime @db.Timestamptz(3)
+  periodEnd    DateTime @db.Timestamptz(3)
+  rowCount     Int
+  hash         String
+  prevSealHash String?
+  createdAt    DateTime @default(now())
+
+  @@unique([restaurantId, periodStart])
+  @@map("audit_seal")
+}
+
+model AuditSettings {
+  restaurantId      String          @id
+  restaurant        Restaurant      @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  managerCategories AuditCategory[] @default([AUTH, STAFF, MENU, TABLES, ORDERS, PAYMENTS, POS, INVENTORY, SETTINGS, EXPORT, SYSTEM])
+  alertsEnabled     Boolean         @default(true)
+  alertEmail        String?
+  alertChannels     String[]        @default(["IN_APP", "EMAIL"])
+  thresholds        Json            @default("{}")
+  extraLoggedReads  String[]        @default([])
+  lastVerifiedAt    DateTime?
+  lastVerifyResult  Json?
+  updatedAt         DateTime        @updatedAt
+}
+
+// Request-level entries that could not be written after retries; re-driven
+// by the sink. Not part of the trail itself.
+model AuditDeadLetter {
+  id        String    @id @default(cuid())
+  payload   Json
+  error     String
+  attempts  Int       @default(0)
+  createdAt DateTime  @default(now())
+  retriedAt DateTime?
+}
+
+// One alert per rule + actor per 15-minute window (the unique key de-dups
+// across API instances).
+model AuditAlert {
+  id           String        @id @default(cuid())
+  restaurantId String
+  rule         String
+  actorKey     String
+  windowStart  DateTime
+  auditId      String
+  summary      String
+  severity     AuditSeverity
+  createdAt    DateTime      @default(now())
+
+  @@unique([restaurantId, rule, actorKey, windowStart])
+  @@index([restaurantId, createdAt])
+}

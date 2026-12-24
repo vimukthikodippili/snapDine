@@ -1,0 +1,75 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+
+  html {
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    @apply min-h-dvh bg-background font-sans text-foreground antialiased;
+    font-feature-settings: "cv11", "ss01";
+  }
+
+  /* Prices, table numbers and timers line up in columns. */
+  .tabular {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+@layer utilities {
+  .text-balance {
+    text-wrap: balance;
+  }
+
+  /* Soft brand glow used behind hero/auth panels. */
+  .bg-brand-glow {
+    background-image:
+      radial-gradient(60% 50% at 20% 0%, hsl(var(--primary) / 0.18), transparent 70%),
+      radial-gradient(50% 40% at 90% 10%, hsl(var(--tone-warning) / 0.14), transparent 70%);
+  }
+
+  .scrollbar-none {
+    scrollbar-width: none;
+  }
+  .scrollbar-none::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+/* Recharts: recessive hairline grid and muted axis text that follow the
+   theme. (CSS variables can't be used in SVG presentation attributes, so
+   these are applied as styles; series marks use currentColor.) */
+@layer components {
+  .chart .recharts-cartesian-grid line {
+    stroke: hsl(var(--chart-grid));
+    stroke-width: 1;
+  }
+  .chart .recharts-cartesian-axis-tick-value {
+    fill: hsl(var(--muted-foreground));
+    font-size: 12px;
+  }
+  .chart .recharts-cartesian-axis-line,
+  .chart .recharts-cartesian-axis-tick-line {
+    stroke: hsl(var(--border));
+  }
+  .chart .recharts-tooltip-cursor {
+    stroke: hsl(var(--muted-foreground) / 0.4);
+  }
+}
+
+/* Module 11: printing a report from the register prints just the report. */
+@media print {
+  header.sticky,
+  [data-sonner-toaster] {
+    display: none !important;
+  }
+  body {
+    background: #fff !important;
+  }
+}

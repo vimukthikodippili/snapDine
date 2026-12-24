@@ -1,0 +1,119 @@
+/*
+ * SnapDine design tokens — the single source of color/radius truth for every
+ * app surface (Admin, Waiter, Kitchen, Customer), so they read as one product.
+ *
+ * Values are HSL triplets (no hsl()/commas) so Tailwind can compose them as
+ * `hsl(var(--x) / <alpha-value>)`, matching shadcn/ui's theming convention.
+ * Import this file once from the app's global stylesheet.
+ *
+ * Dark mode is driven by `data-theme="dark"` on <html> (set by next-themes).
+ */
+
+:root {
+  /* --- Surfaces & text ------------------------------------------------- */
+  --background: 30 20% 99%;
+  --foreground: 20 14% 10%;
+  --card: 0 0% 100%;
+  --card-foreground: 20 14% 10%;
+  --popover: 0 0% 100%;
+  --popover-foreground: 20 14% 10%;
+  --muted: 30 15% 95%;
+  --muted-foreground: 20 6% 40%;
+
+  /* --- Brand (warm tomato). White text on primary is ~4.9:1 (WCAG AA). -- */
+  --primary: 14 85% 44%;
+  --primary-foreground: 0 0% 100%;
+  --secondary: 30 15% 94%;
+  --secondary-foreground: 20 14% 15%;
+  --accent: 30 30% 93%;
+  --accent-foreground: 20 14% 15%;
+  --destructive: 0 72% 45%;
+  --destructive-foreground: 0 0% 100%;
+
+  /* --- Lines & focus ---------------------------------------------------- */
+  --border: 30 12% 88%;
+  --input: 30 12% 84%;
+  --ring: 14 85% 44%;
+  --radius: 0.75rem;
+
+  /* Single-series chart mark. Validated (dataviz validator) against the
+     light card surface: lightness band, chroma and >= 3:1 contrast. */
+  --chart-1: 14 85% 44%;
+  --chart-grid: 30 12% 92%;
+
+  /*
+   * --- Semantic tones -----------------------------------------------------
+   * Each tone has a solid (dots, fills), a subtle background, and a
+   * foreground that is AA-legible on the subtle background.
+   *   success = green, warning = amber, danger = red, neutral = gray
+   */
+  --tone-success: 142 71% 38%;
+  --tone-success-subtle: 142 70% 94%;
+  --tone-success-foreground: 142 72% 22%;
+  --tone-warning: 38 92% 50%;
+  --tone-warning-subtle: 45 95% 91%;
+  --tone-warning-foreground: 28 85% 27%;
+  --tone-danger: 0 72% 51%;
+  --tone-danger-subtle: 0 85% 95%;
+  --tone-danger-foreground: 0 70% 35%;
+  --tone-neutral: 220 9% 46%;
+  --tone-neutral-subtle: 220 14% 94%;
+  --tone-neutral-foreground: 220 12% 28%;
+
+  /*
+   * --- Status tokens (shared color language, Module 1 spec) --------------
+   * green = available/ready, amber = in-progress/occupied,
+   * red = needs-attention/needs-bill, gray = offline/cleaning.
+   */
+  --status-available: var(--tone-success);
+  --status-ready: var(--tone-success);
+  --status-occupied: var(--tone-warning);
+  --status-ordered: var(--tone-warning);
+  --status-needs-bill: var(--tone-danger);
+  --status-needs-attention: var(--tone-danger);
+  --status-cleaning: var(--tone-neutral);
+  --status-offline: var(--tone-neutral);
+}
+
+:root[data-theme='dark'],
+.dark {
+  --background: 20 14% 6%;
+  --foreground: 30 15% 95%;
+  --card: 20 12% 9%;
+  --card-foreground: 30 15% 95%;
+  --popover: 20 12% 9%;
+  --popover-foreground: 30 15% 95%;
+  --muted: 20 10% 14%;
+  --muted-foreground: 30 8% 66%;
+
+  --primary: 16 90% 58%;
+  --primary-foreground: 20 14% 8%;
+  --secondary: 20 10% 15%;
+  --secondary-foreground: 30 15% 95%;
+  --accent: 20 10% 17%;
+  --accent-foreground: 30 15% 95%;
+  --destructive: 0 66% 48%;
+  --destructive-foreground: 0 0% 100%;
+
+  --border: 20 10% 18%;
+  --input: 20 10% 22%;
+  --ring: 16 90% 58%;
+
+  /* One step darker than --primary in dark mode: the brand orange sits
+     just above the dark-mode lightness band (L 0.683 > 0.67). */
+  --chart-1: 16 85% 54%;
+  --chart-grid: 20 10% 16%;
+
+  --tone-success: 142 60% 45%;
+  --tone-success-subtle: 142 40% 14%;
+  --tone-success-foreground: 142 65% 72%;
+  --tone-warning: 38 90% 55%;
+  --tone-warning-subtle: 38 50% 14%;
+  --tone-warning-foreground: 40 90% 70%;
+  --tone-danger: 0 75% 60%;
+  --tone-danger-subtle: 0 50% 16%;
+  --tone-danger-foreground: 0 85% 78%;
+  --tone-neutral: 220 9% 60%;
+  --tone-neutral-subtle: 220 10% 17%;
+  --tone-neutral-foreground: 220 10% 75%;
+}
